@@ -7,8 +7,15 @@
 #define RHASH_BITS (sizeof (rhash) * 8)
 #define RSHIFT     17
 
-#define ROL(x, n) ((x << n) | (x >> (RHASH_BITS - n)))
-#define ROR(x, n) ((x >> n) | (x << (RHASH_BITS - n)))
+static inline rhash rol64(rhash x, ut8 n) {
+	n &= RHASH_BITS - 1;
+	return n? (x << n) | (x >> (RHASH_BITS - n)): x;
+}
+
+static inline rhash ror64(rhash x, ut8 n) {
+	n &= RHASH_BITS - 1;
+	return n? (x >> n) | (x << (RHASH_BITS - n)): x;
+}
 
 const ut64 UT_MAP[256] = {
 	0x000000000000000, 0x000000000000001, 0x000000000000100, 0x000000000000101,
@@ -82,9 +89,9 @@ const ut64 UT_MAP[256] = {
 */
 static rhash hash_full(const ut8 *buf, ut32 len) {
 	rhash hsh = 0;
-	int i;
+	ut32 i;
 	for (i = 0; i < len; i++) {
-		hsh = ROL (hsh, RSHIFT) ^ UT_MAP[buf[i]];
+		hsh = rol64 (hsh, RSHIFT) ^ UT_MAP[buf[i]];
 	}
 	return hsh;
 }
@@ -96,19 +103,35 @@ typedef struct ROLLDATA {
 } RollData;
 
 static inline void roll_forward(RollData *rd, ut8 prev, ut8 next) {
-	rd->roll = ROR (rd->roll, rd->right) ^ UT_MAP[prev];
-	rd->roll = ROL (rd->roll, rd->left) ^ UT_MAP[next];
+	rd->roll = ror64 (rd->roll, rd->right) ^ UT_MAP[prev];
+	rd->roll = rol64 (rd->roll, rd->left) ^ UT_MAP[next];
 }
 
 static inline void rdata_init(RollData *rd, const ut8 *buf, ut32 len) {
 	rd->roll = hash_full (buf, len);
-	rd->right = (len - 1) * RSHIFT % RHASH_BITS;
+	rd->right = ((len - 1) % RHASH_BITS) * RSHIFT % RHASH_BITS;
 	rd->left = (rd->right + RSHIFT) % RHASH_BITS;
 }
 
 static inline bool kw_cmp(const ut8 *buf, RSearchKeyword *kw) {
 	int i = memcmp (buf, kw->bin_keyword, kw->keyword_length);
 	return i? false: true;
+}
+
+static inline int rk_match_at(RSearch *srch, RSearchKeyword *kw, const ut8 *buf, ut64 addr, int *skip) {
+	if (!kw_cmp (buf, kw)) {
+		return 1;
+	}
+	const ut64 prev_nhits = srch->nhits;
+	const ut64 prev_last = kw->last;
+	int t = r_search_hit_sz (srch, kw, addr, kw->keyword_length);
+	if (!t || t > 1) {
+		return t;
+	}
+	if (!srch->overlap && (srch->nhits != prev_nhits || kw->last != prev_last)) {
+		*skip = kw->keyword_length - 1;
+	}
+	return 1;
 }
 
 static inline int rk_many(RSearch *srch, ut64 from, ut64 to) {
@@ -130,15 +153,18 @@ R_IPI int search_rk(RSearch *srch, ut64 from, ut64 to, const RBreakBind *brk) {
 		return -1;
 	}
 	ut32 klen = kw->keyword_length;
-	if (klen > to - from) {
+	if (!klen || to < from || klen > to - from) {
 		return 0; // no possible matches
+	}
+	if (srch->maxhits && srch->nhits >= srch->maxhits) {
+		return 0;
 	}
 
 	// fill buffer
 	const ut32 maxbuf = R_MAX (0x1000, klen * 2);
 	ut32 blen = R_MIN (maxbuf, to - from);
 	ut8 *buf = malloc (blen);
-	if (!buf || srch->iob.read_at (srch->iob.io, from, buf, blen) != blen) {
+	if (!buf || srch->iob.read_at (srch->iob.io, from, buf, blen) != (int)blen) {
 		free (buf);
 		return -1;
 	}
@@ -148,8 +174,8 @@ R_IPI int search_rk(RSearch *srch, ut64 from, ut64 to, const RBreakBind *brk) {
 	rhash needle = hash_full (kw->bin_keyword, klen);
 	rdata_init (&hay, buf, klen);
 
+	const ut64 old_nhits = srch->nhits;
 	int skip = 0;
-	int hits = 0;
 	ut64 addr = from;
 	while (true) {
 		// eat through data in buffer
@@ -157,17 +183,11 @@ R_IPI int search_rk(RSearch *srch, ut64 from, ut64 to, const RBreakBind *brk) {
 		for (i = 0; i < blen - klen; i++) {
 			if (skip) {
 				skip--;
-			} else {
-				if (needle == hay.roll && kw_cmp (buf + i, kw)) {
-					int t = r_search_hit_sz (srch, kw, addr + i, klen);
-					hits++;
-					if (!t || t > 1) {
-						free (buf);
-						return t? hits: -1;
-					}
-					if (!srch->overlap) {
-						skip = klen - 1;
-					}
+			} else if (needle == hay.roll) {
+				int t = rk_match_at (srch, kw, buf + i, addr + i, &skip);
+				if (!t || t > 1) {
+					free (buf);
+					return t? (int)(srch->nhits - old_nhits): -1;
 				}
 			}
 			// remove first and add next ut8's in buff to hash
@@ -175,18 +195,28 @@ R_IPI int search_rk(RSearch *srch, ut64 from, ut64 to, const RBreakBind *brk) {
 		}
 
 		addr += i;
-		if (addr >= to - klen || r_break_check (brk)) {
+		if (addr >= to - klen) {
+			if (!skip && needle == hay.roll) {
+				int t = rk_match_at (srch, kw, buf + i, addr, &skip);
+				if (!t) {
+					free (buf);
+					return -1;
+				}
+			}
+			break;
+		}
+		if (r_break_check (brk)) {
 			break;
 		}
 
 		// move leftover to start of buffer, and fill the rest
 		memmove (buf, buf + i, klen);
 		blen = R_MIN (maxbuf, to - addr);
-		if (srch->iob.read_at (srch->iob.io, addr + klen, buf + klen, blen - klen) != blen - klen) {
+		if (srch->iob.read_at (srch->iob.io, addr + klen, buf + klen, blen - klen) != (int)(blen - klen)) {
 			free (buf);
 			return -1;
 		}
 	}
 	free (buf);
-	return 0;
+	return (int)(srch->nhits - old_nhits);
 }
