@@ -1709,6 +1709,38 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=/k at exact end of buffer
+FILE=malloc://11
+CMDS=<<EOF
+w ZZZZAAABAAA
+/k AAABAAA
+/kj AAABAAA
+EOF
+EXPECT=<<EOF
+0x00000004 hit0_0 "ZZZZAAABAAA"
+[{"addr":4,"type":"string","data":"ZZZZAAABAAA"}]
+EOF
+RUN
+
+NAME=/k exact buffer length and single byte
+FILE=malloc://7
+CMDS=<<EOF
+w AAABAAA
+/k AAABAAA
+?e --
+w abababa
+/k a
+EOF
+EXPECT=<<EOF
+0x00000000 hit0_0 "AAABAAA"
+--
+0x00000000 hit1_0 "abababa"
+0x00000002 hit1_1 "abababa"
+0x00000004 hit1_2 "abababa"
+0x00000006 hit1_3 "abababa"
+EOF
+RUN
+
 NAME=pm lzma
 FILE=bins/other/hello-world.lzma
 CMDS=<<EOF
